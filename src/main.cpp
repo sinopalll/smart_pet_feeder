@@ -135,49 +135,46 @@ int cariJadwal(const int16_t* daftar, int n, int menit) {
 // ------------------------------------------------------------
 // SENSOR
 // ------------------------------------------------------------
-// Membaca jarak ultrasonik (cm). Menggunakan median filter 3 sampel
-// dan jeda 40ms antar-ping untuk meredam gema pantulan di dalam wadah silinder.
-// Mengembalikan -1.0 jika sensor tidak merespons (timeout).
+// Membaca jarak ultrasonik (cm) dengan median filter 5 sampel.
+// Filter dua arah: tolak noise < 0.5 cm DAN pantulan liar > tinggi wadah + 3 cm.
+// Mengembalikan -1.0 jika tidak ada sampel valid (sensor timeout / gagal).
 float bacaJarakUltrasonik() {
-  float bacaan[3];
-  int count = 0;
+  float sampel[5];
+  int validCount = 0;
 
-  for (int i = 0; i < 3; i++) {
+  for (int i = 0; i < 5; i++) {
     digitalWrite(PIN_TRIG, LOW);
     delayMicroseconds(2);
     digitalWrite(PIN_TRIG, HIGH);
     delayMicroseconds(10);
     digitalWrite(PIN_TRIG, LOW);
 
-    // Timeout 25000 us (~4.2 meter)
-    long durasi = pulseIn(PIN_ECHO, HIGH, 25000);
+    long durasi = pulseIn(PIN_ECHO, HIGH, 30000);
     if (durasi > 0) {
-      float d = durasi * 0.0343f / 2.0f;
-      // Filter jarak fisik valid (jarak <= batas minimal di-clamp 100% oleh hitungPersen)
-      if (d > 0.5f) { 
-        bacaan[count++] = d;
+      float jarak = durasi * 0.0343f / 2.0f;
+      // Filter bawah: abaikan noise < 0.5 cm
+      // Filter atas:  abaikan pantulan ganda yang melebihi tinggi wadah
+      if (jarak > 0.5f && jarak <= TINGGI_WADAH_CM + 3.0f) {
+        sampel[validCount++] = jarak;
       }
     }
-    if (i < 2) delay(40); // Jeda redaman gema pantulan tabung
+    if (i < 4) delay(35); // Jeda redaman gema (tidak perlu setelah ping terakhir)
   }
 
-  if (count == 0) return -1.0f;
+  if (validCount == 0) return -1.0f;
 
-  // Sorting sampel valid
-  for (int i = 0; i < count - 1; i++) {
-    for (int j = i + 1; j < count; j++) {
-      if (bacaan[i] > bacaan[j]) {
-        float temp = bacaan[i];
-        bacaan[i] = bacaan[j];
-        bacaan[j] = temp;
+  // Urutkan sampel valid untuk mengambil median
+  for (int i = 0; i < validCount - 1; i++) {
+    for (int j = i + 1; j < validCount; j++) {
+      if (sampel[j] < sampel[i]) {
+        float temp = sampel[i];
+        sampel[i] = sampel[j];
+        sampel[j] = temp;
       }
     }
   }
 
-  // Median filter untuk menolak noise/glitch
-  if (count == 3) return bacaan[1];
-  if (count == 2) return (bacaan[0] + bacaan[1]) / 2.0f;
-  return bacaan[0];
+  return sampel[validCount / 2]; // Median
 }
 
 // Menghitung persentase sisa pakan (0..100%). Return -1 jika pembacaan tidak valid.
@@ -235,12 +232,25 @@ void pantauPorsi() {
 
   if (!tutup) {
     if (std::isnan(beratAwalPorsi)) {
-      tutup = lama >= DURASI_BUKA_CADANGAN_MS;   // load cell error: pakai durasi
-    } else if (scale.is_ready()) {
-      tutup = fmaxf(scale.get_units(1), 0.0f) - beratAwalPorsi >= TARGET_PORSI_GRAM - MARGIN_JATUHAN_GRAM;
+      tutup = lama >= DURASI_BUKA_CADANGAN_MS;   // load cell error: pakai durasi cadangan
+    } else {
+      // wait_ready_timeout memastikan setiap siklus mendapat data segar dari HX711
+      // (is_ready() bisa skip cycle sehingga threshold tidak terdeteksi tepat waktu)
+      if (scale.wait_ready_timeout(80)) {
+        float beratSekarang  = fmaxf(scale.get_units(1), 0.0f);
+        float tambahan       = beratSekarang - beratAwalPorsi;
+        float ambangTutup    = TARGET_PORSI_GRAM - MARGIN_JATUHAN_GRAM;
+        Serial.printf("[PORSI] +%.1f g / ambang %.0f g (%lu ms)\n", tambahan, ambangTutup, lama);
+        tutup = tambahan >= ambangTutup;
+      }
     }
   }
-  if (tutup) tutupKatup();
+
+  if (tutup) {
+    Serial.printf("[AKSI] Tutup katup — alasan: %s\n",
+                  lama >= MAKSIMAL_WAKTU_BUKA ? "timeout" : "target tercapai");
+    tutupKatup();
+  }
 }
 
 // Pengaman universal untuk SEMUA mode. Return true jika katup benar-benar dibuka.
@@ -322,6 +332,11 @@ void cekJadwalMakan() {
 // PENGAWASAN & TELEMETRI
 // ------------------------------------------------------------
 void loopPengawasan() {
+  // Counter kegagalan berturut-turut; alert Blynk hanya muncul setelah ambang batas
+  static uint8_t gagalUltrasonik = 0;
+  static uint8_t gagalLoadCell   = 0;
+  const  uint8_t AMBANG_GAGAL    = 2; // 2 × 4 dtk = 8 dtk sebelum alert dikirim
+
   long rssi = WiFi.RSSI();
   Blynk.virtualWrite(V9, rssi);
   if (sedangMemberi) return;   // pemantauan berat ditangani pantauPorsi()
@@ -330,18 +345,28 @@ void loopPengawasan() {
 
   float jarak = bacaJarakUltrasonik();
   int persen = jarak >= 0 ? hitungPersen(jarak) : -1;
-  if (persen >= 0) Blynk.virtualWrite(V0, persen);
-  else             alert += "ULTRASONIK: Tidak merespons. ";
+  if (persen >= 0) {
+    gagalUltrasonik = 0;
+    Blynk.virtualWrite(V0, persen);
+  } else {
+    if (gagalUltrasonik < AMBANG_GAGAL) gagalUltrasonik++;
+    if (gagalUltrasonik >= AMBANG_GAGAL) alert += "ULTRASONIK: Tidak merespons. ";
+  }
 
   float berat = bacaBeratLoadCell();
-  if (!std::isnan(berat)) Blynk.virtualWrite(V1, berat);
-  else                    alert += "LOADCELL: Tidak merespons. ";
+  if (!std::isnan(berat)) {
+    gagalLoadCell = 0;
+    Blynk.virtualWrite(V1, berat);
+  } else {
+    if (gagalLoadCell < AMBANG_GAGAL) gagalLoadCell++;
+    if (gagalLoadCell >= AMBANG_GAGAL) alert += "LOADCELL: Tidak merespons. ";
+  }
 
   if (rssi <= -90) alert += "WIFI: Sinyal lemah (" + String(rssi) + " dBm). ";
 
-  if (alert.length()) Serial.println("[ERROR] " + alert);
+  if (alert.length()) Serial.println("[WARN] " + alert);
 
-  // Kirim hanya jika berbeda dari sebelumnya (string kosong = membersihkan widget)
+  // Kirim ke Blynk hanya jika state alert berubah (kosong = hapus notifikasi)
   if (alert != alertSensorTerakhir) {
     alertSensorTerakhir = alert;
     Blynk.virtualWrite(V8, alert);
